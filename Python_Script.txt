@@ -1,0 +1,1451 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean
+
+import matplotlib
+import numpy as np
+from rdflib import Graph, URIRef
+from rdflib.namespace import RDF, RDFS
+
+# Smart backend detection: inline/interactive for Jupyter notebooks, Agg for headless CLI.
+try:
+    _ip = get_ipython()  # type: ignore[name-defined]
+    if _ip is not None:
+        _ip.run_line_magic("matplotlib", "inline")
+        from IPython.display import HTML, display
+    else:
+        raise RuntimeError("No active IPython shell")
+except Exception:
+    matplotlib.use("Agg")
+    display = None
+    HTML = None
+
+import matplotlib.pyplot as plt
+
+# Works both as a standalone script and inside Jupyter notebooks (__file__ undefined).
+ROOT = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+
+DEFAULT_GOLD_CANDIDATES = {
+    "Taxonomy": [ROOT / "gold" / "Gold_Taxonomy.ttl", ROOT / "Gold_taxonomy.owl", ROOT / "Gold_Taxonomy.owl"],
+    "Business": [ROOT / "gold" / "Gold_Business.ttl", ROOT / "Gold_Business.owl"],
+    "Person": [ROOT / "gold" / "Gold_Person.ttl", ROOT / "Gold_Person.owl"],
+}
+GENERATED_DIR = ROOT / "generated"
+OUTPUT_DIR = ROOT / "evaluation_results"
+
+RDF_TYPE = str(RDF.type)
+SUBCLASS = str(RDFS.subClassOf)
+
+DOMAIN_INDEX_MAP = {
+    "1": "Taxonomy",
+    "2": "Business",
+    "3": "Person",
+}
+STRATEGY_PREFIX_MAP = {
+    "ZERO": "ZS",
+    "ZS": "ZS",
+    "FS": "FS",
+    "R+ZS": "R+ZS",
+    "R+FS": "R+FS",
+}
+DOMAIN_ORDER = ["Taxonomy", "Business", "Person"]
+STRATEGY_ORDER = ["ZS", "FS", "R+ZS", "R+FS"]
+STRATEGY_DISPLAY_NAMES = {
+    "ZS": "Zero-Shot",
+    "FS": "Few-Shot",
+    "R+ZS": "Role+Zero-Shot",
+    "R+FS": "Role+Few-Shot",
+}
+MODEL_ORDER = ["Gemini", "DeepSeek", "Copilot"]
+MODEL_COLORS = {
+    "Gemini": "#2563eb",
+    "DeepSeek": "#dc2626",
+    "Copilot": "#059669",
+}
+
+LEVEL_ORDER_NUM = {
+    "TokenIndividual": 0,
+    "1stOrderClass": 1,
+    "2ndOrderClass": 2,
+    "3rdOrderClass": 3,
+}
+MLT_FOUNDATION_LEVELS = {
+    "TokenIndividual": 1,
+    "1stOrderClass": 2,
+    "2ndOrderClass": 3,
+    "3rdOrderClass": 4,
+}
+CLASS_TYPE_TOKENS = {"Class", "1stOrderClass", "2ndOrderClass", "3rdOrderClass"}
+
+# Explicit aliases observed in the supplied gold files and LLM outputs.
+# Keys map to canonical local names. Do not silently equate unrelated terms.
+ALIASES = {
+    # Predicate spelling variants
+    "isPowertypeOf": "isPowertypeOf",
+    "isPowerTypeOf": "isPowertypeOf",
+    "isSubordinateOf": "isSubordinateOf",
+    "isSubordinateTo": "isSubordinateOf",
+    "isSubordinationOf": "isSubordinateOf",
+    "properSpecializes": "isSubordinateOf",
+    "isCharacterization": "isCharacterizationOf",
+    "isCharacterizationOf": "isCharacterizationOf",
+    # MLT order-class variants
+    "FirstOrderClass": "1stOrderClass",
+    "FirstOrderType": "1stOrderClass",
+    "SecondOrderClass": "2ndOrderClass",
+    "SecondOrderType": "2ndOrderClass",
+    "ThirdOrderClass": "3rdOrderClass",
+    "ThirdOrderType": "3rdOrderClass",
+    "TokenIndividualClass": "TokenIndividual",
+    "Token": "TokenIndividual",
+    # Domain class spelling variants (Business)
+    "SoftwareDesigner": "SWDesigner",
+    "DatabaseDesigner": "DBDesigner",
+}
+
+# ---------------------------------------------------------------------------
+# Fixed expected checks. Each tuple is (subject local name, predicate local
+# name, object local name). Checks are fixed before generated files are read.
+# ---------------------------------------------------------------------------
+
+EXPECTED_LEVELS = {
+    "Taxonomy": {
+        "Cecil": "TokenIndividual",
+        "Organism": "1stOrderClass",
+        "Panthera": "1stOrderClass",
+        "PantheraSpecies": "1stOrderClass",
+        "PantheraOnca": "1stOrderClass",
+        "PantheraTigris": "1stOrderClass",
+        "PantheraLeo": "1stOrderClass",
+        "Genus": "2ndOrderClass",
+        "Species": "2ndOrderClass",
+        "GenusType": "3rdOrderClass",
+        "SpeciesType": "3rdOrderClass",
+        "TaxonomicRank": "3rdOrderClass",
+    },
+    "Person": {
+        "Ana": "TokenIndividual",
+        "Bob": "TokenIndividual",
+        "Person": "1stOrderClass",
+        "Woman": "1stOrderClass",
+        "Man": "1stOrderClass",
+        "Manager": "1stOrderClass",
+        "Researcher": "1stOrderClass",
+        "FemaleManager": "1stOrderClass",
+        "MaleManager": "1stOrderClass",
+        "PersonType": "2ndOrderClass",
+        "PersonTypeByGender": "2ndOrderClass",
+        "EmployeeType": "2ndOrderClass",
+        "EmployeeRoleTypeByGender": "2ndOrderClass",
+    },
+    "Business": {
+        "Alice": "TokenIndividual",
+        "Bob": "TokenIndividual",
+        "Carol": "TokenIndividual",
+        "David": "TokenIndividual",
+        "Employee": "1stOrderClass",
+        "Programmer": "1stOrderClass",
+        "DBDesigner": "1stOrderClass",
+        "SWDesigner": "1stOrderClass",
+        "Manager": "1stOrderClass",
+        "Director": "1stOrderClass",
+        "EmployeeType": "2ndOrderClass",
+        "BusinessRole": "2ndOrderClass",
+        "ManagementRole": "2ndOrderClass",
+    },
+}
+
+# C2: expected instance-of / meta-class assertions. The level typing of
+# meta-classes themselves is assessed in C1; C2 checks their instantiations.
+EXPECTED_C2 = {
+    "Taxonomy": [
+        ("Genus", "rdf:type", "TaxonomicRank"),
+        ("Species", "rdf:type", "TaxonomicRank"),
+        ("Panthera", "rdf:type", "Genus"),
+        ("PantheraSpecies", "rdf:type", "Species"),
+        ("PantheraOnca", "rdf:type", "PantheraSpecies"),
+        ("PantheraTigris", "rdf:type", "PantheraSpecies"),
+        ("PantheraLeo", "rdf:type", "PantheraSpecies"),
+        ("Cecil", "rdf:type", "PantheraLeo"),
+    ],
+    "Person": [
+        ("1stOrderClass", "rdf:type", "2ndOrderClass"),
+        ("2ndOrderClass", "rdf:type", "3rdOrderClass"),
+        ("Woman", "rdf:type", "PersonTypeByGender"),
+        ("Man", "rdf:type", "PersonTypeByGender"),
+        ("Manager", "rdf:type", "EmployeeType"),
+        ("Researcher", "rdf:type", "EmployeeType"),
+        ("FemaleManager", "rdf:type", "EmployeeRoleTypeByGender"),
+        ("MaleManager", "rdf:type", "EmployeeRoleTypeByGender"),
+        ("Ana", "rdf:type", "FemaleManager"),
+        ("Bob", "rdf:type", "MaleManager"),
+    ],
+    "Business": [
+        ("1stOrderClass", "rdf:type", "2ndOrderClass"),
+        ("2ndOrderClass", "rdf:type", "3rdOrderClass"),
+        ("Programmer", "rdf:type", "BusinessRole"),
+        ("DBDesigner", "rdf:type", "BusinessRole"),
+        ("SWDesigner", "rdf:type", "BusinessRole"),
+        ("Manager", "rdf:type", "ManagementRole"),
+        ("Director", "rdf:type", "ManagementRole"),
+        ("Alice", "rdf:type", "Programmer"),
+        ("Bob", "rdf:type", "DBDesigner"),
+        ("Carol", "rdf:type", "Manager"),
+        ("David", "rdf:type", "Director"),
+    ],
+}
+
+# C3: expected intra-level / subordination assertions.
+EXPECTED_C3 = {
+    "Taxonomy": [
+        ("Genus", "rdfs:subClassOf", "1stOrderClass"),
+        ("Species", "rdfs:subClassOf", "1stOrderClass"),
+        ("Organism", "rdfs:subClassOf", "TokenIndividual"),
+        ("Panthera", "rdfs:subClassOf", "Organism"),
+        ("PantheraSpecies", "rdfs:subClassOf", "Organism"),
+        ("PantheraOnca", "rdfs:subClassOf", "Panthera"),
+        ("PantheraTigris", "rdfs:subClassOf", "Panthera"),
+        ("PantheraLeo", "rdfs:subClassOf", "Panthera"),
+        ("Species", "isSubordinateOf", "Genus"),
+    ],
+    "Person": [
+        ("Person", "rdfs:subClassOf", "TokenIndividual"),
+        ("Woman", "rdfs:subClassOf", "Person"),
+        ("Man", "rdfs:subClassOf", "Person"),
+        ("Manager", "rdfs:subClassOf", "Person"),
+        ("Researcher", "rdfs:subClassOf", "Person"),
+        ("FemaleManager", "rdfs:subClassOf", "Manager"),
+        ("FemaleManager", "rdfs:subClassOf", "Woman"),
+        ("MaleManager", "rdfs:subClassOf", "Manager"),
+        ("MaleManager", "rdfs:subClassOf", "Man"),
+        ("PersonTypeByGender", "rdfs:subClassOf", "PersonType"),
+        ("EmployeeType", "rdfs:subClassOf", "PersonType"),
+        ("EmployeeRoleTypeByGender", "rdfs:subClassOf", "EmployeeType"),
+        ("EmployeeRoleTypeByGender", "isSubordinateOf", "PersonTypeByGender"),
+    ],
+    "Business": [
+        ("Employee", "rdfs:subClassOf", "TokenIndividual"),
+        ("Programmer", "rdfs:subClassOf", "Employee"),
+        ("DBDesigner", "rdfs:subClassOf", "Employee"),
+        ("SWDesigner", "rdfs:subClassOf", "Employee"),
+        ("Manager", "rdfs:subClassOf", "Employee"),
+        ("Director", "rdfs:subClassOf", "Employee"),
+        ("EmployeeType", "rdfs:subClassOf", "1stOrderClass"),
+        ("BusinessRole", "rdfs:subClassOf", "1stOrderClass"),
+        ("ManagementRole", "rdfs:subClassOf", "1stOrderClass"),
+        ("BusinessRole", "isSubordinateOf", "EmployeeType"),
+        ("ManagementRole", "isSubordinateOf", "EmployeeType"),
+    ],
+}
+
+# C4: expected cross-level assertions.
+EXPECTED_C4 = {
+    "Taxonomy": [
+        ("GenusType", "isPowertypeOf", "Genus"),
+        ("SpeciesType", "isPowertypeOf", "Species"),
+        ("Genus", "isCharacterizationOf", "Organism"),
+        ("Species", "isCharacterizationOf", "Organism"),
+        ("PantheraSpecies", "isCharacterizationOf", "Panthera"),
+    ],
+    "Person": [
+        ("1stOrderClass", "isPowertypeOf", "TokenIndividual"),
+        ("2ndOrderClass", "isPowertypeOf", "1stOrderClass"),
+        ("PersonType", "isPowertypeOf", "Person"),
+        ("PersonTypeByGender", "isCharacterizationOf", "Person"),
+        ("EmployeeType", "isCharacterizationOf", "Person"),
+    ],
+    "Business": [
+        ("1stOrderClass", "isPowertypeOf", "TokenIndividual"),
+        ("2ndOrderClass", "isPowertypeOf", "1stOrderClass"),
+        ("EmployeeType", "isPowertypeOf", "Employee"),
+        ("BusinessRole", "isCharacterizationOf", "Employee"),
+        ("ManagementRole", "isCharacterizationOf", "Employee"),
+    ],
+}
+
+METRIC_NAMES = [
+    "C1", "C2", "C3", "C4", "C5", "overall_semantic_score",
+    "C5_precision", "C5_recall", "C5_F1", "C5_accuracy", "C5_class_recall",
+    "C5_TP", "C5_FP", "C5_FN", "triples_generated",
+    "violations_count", "failed_checks_count",
+]
+
+
+def resolve_gold_files(gold_dir: Path | None = None) -> dict[str, Path]:
+    """Locate the three gold ontology files from --gold-dir or repo defaults."""
+    resolved = {}
+    for domain, candidates in DEFAULT_GOLD_CANDIDATES.items():
+        if gold_dir is not None:
+            domain_candidates = [
+                gold_dir / f"Gold_{domain}.ttl",
+                gold_dir / f"Gold_{domain}.owl",
+                gold_dir / f"Gold_{domain.lower()}.owl",
+                gold_dir / f"Gold_{domain.lower()}.ttl",
+            ]
+        else:
+            domain_candidates = candidates
+        found = next((p for p in domain_candidates if p.exists()), None)
+        if found is None:
+            tried = ", ".join(str(p) for p in domain_candidates)
+            raise FileNotFoundError(f"Gold file for '{domain}' not found. Tried: {tried}")
+        resolved[domain] = found
+    return resolved
+
+
+def local_name(term) -> str:
+    """Return a stable local name for URIRefs and preserve literals."""
+    if isinstance(term, URIRef):
+        value = str(term)
+        if "#" in value:
+            return value.rsplit("#", 1)[1]
+        return value.rstrip("/").rsplit("/", 1)[-1]
+    return str(term)
+
+
+def canonical_name(name: str) -> str:
+    return ALIASES.get(name, name)
+
+
+def canonical_predicate(name: str) -> str:
+    if name in ("rdf:type", "rdfs:subClassOf"):
+        return name
+    return canonical_name(name)
+
+
+def triple_key(s, p, o) -> tuple[str, str, str]:
+    p_str = str(p)
+    pred = (
+        "rdf:type" if p_str == RDF_TYPE
+        else "rdfs:subClassOf" if p_str == SUBCLASS
+        else local_name(p)
+    )
+    return (
+        canonical_name(local_name(s)),
+        canonical_predicate(pred),
+        canonical_name(local_name(o)),
+    )
+
+
+def normalise_check(check: tuple[str, str, str]) -> tuple[str, str, str]:
+    s, p, o = check
+    return (canonical_name(s), canonical_predicate(p), canonical_name(o))
+
+
+def clean_turtle_source(text: str) -> str:
+    """Sanitize LLM output quirks (markdown fences, Bing tags, unbracketed URIs, etc.)."""
+    cleaned = re.sub(r"```[a-zA-Z]*\n?", "", text).replace("```", "")
+    cleaned = re.sub(r"\([^\)]*in\s+Bing\)", "", cleaned)
+    cleaned = re.sub(
+        r"@prefix\s+([a-zA-Z0-9_\-]*:)\s+(https?://[^\s<>]+)\s*\.",
+        r"@prefix \1 <\2> .",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?<!<)(https?://[^\s<>]+)(?!>)", r"<\1>", cleaned)
+    header_keywords = [
+        "Classes", "Object Properties", "Axioms", "Individuals?",
+        "MLT Core Classes", "MLT meta-classes", "MLT object properties",
+        "Domain classes", "Panthera.*", "Business.*", "Roles.*",
+        "Person.*", "Meta-Classes",
+    ]
+    for hk in header_keywords:
+        cleaned = re.sub(rf"(?m)^({hk})\s*$", r"# \1", cleaned)
+    cleaned = re.sub(
+        r"(#{5,}\s*\n)([A-Za-z][A-Za-z0-9_\s\-]+)(\n\s*#{5,})",
+        r"\1# \2\3",
+        cleaned,
+    )
+    # Fix comma used instead of semicolon right before a new predicate.
+    cleaned = re.sub(
+        r",\s*(?=(?:rdf:type|rdfs:subClassOf|rdfs:subPropertyOf|mlt:is[A-Za-z]+)\b)",
+        " ; ",
+        cleaned,
+    )
+    return cleaned.strip()
+
+
+def parse_rdf_text(raw_text: str, suffix: str = ".ttl") -> Graph:
+    """Parse RDF text, preferring Turtle for .owl/.ttl with XML/NT fallback."""
+    ext = suffix.lower()
+    if ext == ".ttl":
+        formats = ("turtle",)
+    elif ext == ".nt":
+        formats = ("nt",)
+    elif ext == ".rdf":
+        formats = ("xml", "turtle")
+    else:
+        # Repo .owl files are Turtle, though external .owl files may be RDF/XML.
+        formats = ("turtle", "xml", "n3", "nt")
+
+    cleaned = clean_turtle_source(raw_text)
+    last_err = None
+    for fmt in formats:
+        source = cleaned if fmt in ("turtle", "n3") else raw_text
+        try:
+            g = Graph()
+            g.parse(data=source, format=fmt)
+            return g
+        except Exception as exc:
+            last_err = exc
+    raise ValueError(f"Failed to parse RDF ({', '.join(formats)}): {last_err}") from last_err
+
+
+def extract_attempts_from_file(path: Path) -> list[tuple[int | None, str]]:
+    """Return [(attempt_num_or_None, raw_text), ...] from a single- or multi-attempt file."""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    marker_re = re.compile(r"(?i)(?:First|Second)\s+(?:Test|Attempt)")
+    markers = marker_re.findall(text)
+    chunks = marker_re.split(text)
+    if markers and len(chunks) > 1:
+        extracted = []
+        for marker, chunk in zip(markers, chunks[1:]):
+            att_num = 1 if "first" in marker.lower() else 2
+            extracted.append((att_num, chunk.strip()))
+        return extracted
+    return [(None, text.strip())]
+
+
+def graph_triples(graph: Graph) -> set[tuple[str, str, str]]:
+    return {triple_key(s, p, o) for s, p, o in graph}
+
+
+def score_fixed_checks(graph_keys: set[tuple[str, str, str]], checks: list[tuple[str, str, str]]):
+    """Missing expected assertions remain in the denominator and fail."""
+    norm_pairs = [(check, normalise_check(check)) for check in checks]
+    passed = [orig for orig, norm in norm_pairs if norm in graph_keys]
+    failed = [
+        f"{orig[0]} {orig[1]} {orig[2]}"
+        for orig, norm in norm_pairs if norm not in graph_keys
+    ]
+    total = len(checks)
+    return {
+        "passed": len(passed),
+        "applicable": total,
+        "score": 100.0 * len(passed) / total if total else float("nan"),
+        "failed_checks": failed,
+    }
+
+
+def score_c1(graph_keys: set[tuple[str, str, str]], domain: str):
+    """Check abstraction level, allowing 1st/3rd-order levels to be entailed by typing
+    or intra-level rdfs:subClassOf chains (when no conflicting order type is asserted).
+    """
+    expected = EXPECTED_LEVELS[domain]
+    all_levels = set(LEVEL_ORDER_NUM)
+
+    explicit_levels = {
+        entity: {o for s, p, o in graph_keys if s == entity and p == "rdf:type" and o in all_levels}
+        for entity in expected
+    }
+
+    satisfied_1st = set()
+    for entity, level in expected.items():
+        if level != "1stOrderClass":
+            continue
+        if explicit_levels[entity] - {"1stOrderClass"}:
+            continue
+        if "1stOrderClass" in explicit_levels[entity]:
+            satisfied_1st.add(entity)
+        elif (
+            any(s == entity and p == "rdf:type" and expected.get(o) == "2ndOrderClass" for s, p, o in graph_keys)
+            or any(o == entity and p == "rdf:type" and expected.get(s) == "TokenIndividual" for s, p, o in graph_keys)
+        ):
+            satisfied_1st.add(entity)
+
+    changed = True
+    while changed:
+        changed = False
+        for entity, level in expected.items():
+            if level != "1stOrderClass" or entity in satisfied_1st:
+                continue
+            if explicit_levels[entity] - {"1stOrderClass"}:
+                continue
+            if any(s == entity and p == "rdfs:subClassOf" and o in satisfied_1st for s, p, o in graph_keys):
+                satisfied_1st.add(entity)
+                changed = True
+
+    passed = []
+    failed = []
+    for entity, level in expected.items():
+        if explicit_levels[entity] - {level}:
+            ok = False
+        elif level == "1stOrderClass":
+            ok = entity in satisfied_1st
+        elif level == "3rdOrderClass":
+            ok = ("3rdOrderClass" in explicit_levels[entity]) or any(
+                o == entity and p == "rdf:type" and expected.get(s) == "2ndOrderClass"
+                for s, p, o in graph_keys
+            )
+        else:
+            ok = level in explicit_levels[entity]
+        (passed if ok else failed).append(entity)
+
+    total = len(expected)
+    return {
+        "passed": len(passed),
+        "applicable": total,
+        "score": 100.0 * len(passed) / total if total else float("nan"),
+        "failed_checks": [
+            f"{entity} expected level {level}"
+            for entity, level in expected.items() if entity in failed
+        ],
+    }
+
+
+def score_c5(
+    generated_keys: set[tuple[str, str, str]],
+    gold_keys: set[tuple[str, str, str]],
+    domain: str,
+):
+    tp = len(generated_keys & gold_keys)
+    fp = len(generated_keys - gold_keys)
+    fn = len(gold_keys - generated_keys)
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    accuracy = tp / (tp + fp + fn) if (tp + fp + fn) else 0.0
+
+    expected = EXPECTED_LEVELS[domain]
+    gold_classes = {
+        entity for entity, level in expected.items() if level != "TokenIndividual"
+    }
+    generated_classes = {
+        s for s, p, o in generated_keys
+        if (
+            (p == "rdf:type" and o in CLASS_TYPE_TOKENS)
+            or (p == "rdfs:subClassOf")
+            or (p == "rdf:type" and expected.get(o) in {"2ndOrderClass", "3rdOrderClass"})
+        )
+    }
+    classes_found = len(gold_classes & generated_classes)
+    class_recall = classes_found / len(gold_classes) if gold_classes else 0.0
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": precision * 100.0,
+        "recall": recall * 100.0,
+        "f1": f1 * 100.0,
+        "accuracy": accuracy * 100.0,
+        "class_recall": class_recall * 100.0,
+        "classes_found": classes_found,
+        "total_gold_classes": len(gold_classes),
+        "score": ((recall + class_recall) / 2.0) * 100.0,
+    }
+
+
+def detect_mlt_violations(
+    generated_keys: set[tuple[str, str, str]],
+    gold_keys: set[tuple[str, str, str]],
+    domain: str,
+) -> list[dict[str, str]]:
+    """Detect concrete MLT ontological anti-patterns and semantic violations."""
+    expected = EXPECTED_LEVELS[domain]
+    entity_order = {e: LEVEL_ORDER_NUM[lvl] for e, lvl in expected.items()}
+    entity_order.update(MLT_FOUNDATION_LEVELS)
+
+    violations: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_violation(vtype: str, msg: str):
+        key = (vtype, msg)
+        if key not in seen:
+            seen.add(key)
+            violations.append({"type": vtype, "message": msg})
+
+    types_by_entity: dict[str, set[str]] = defaultdict(set)
+    for s, p, o in generated_keys:
+        if p == "rdf:type":
+            types_by_entity[s].add(o)
+
+    # 1. Abstraction-level punning / conflicting order typing
+    for entity, level_name in expected.items():
+        exp_ord = LEVEL_ORDER_NUM[level_name]
+        ent_types = types_by_entity.get(entity, set())
+        explicit_orders = {LEVEL_ORDER_NUM[t] for t in ent_types if t in LEVEL_ORDER_NUM}
+
+        if len(explicit_orders) > 1:
+            add_violation(
+                "CONFLICTING_ORDER_TYPES",
+                f"Entity '{entity}' assigned conflicting MLT orders: {sorted(explicit_orders)}.",
+            )
+        if exp_ord == 0 and (ent_types & CLASS_TYPE_TOKENS):
+            add_violation(
+                "INDIVIDUAL_AS_CLASS",
+                f"Token individual '{entity}' (Order 0) mistakenly typed as class ({sorted(ent_types & CLASS_TYPE_TOKENS)}).",
+            )
+        if exp_ord >= 1:
+            if "NamedIndividual" in ent_types:
+                add_violation(
+                    "OWL_PUNNING",
+                    f"Class '{entity}' (Order {exp_ord}) punned with owl:NamedIndividual.",
+                )
+            if "TokenIndividual" in ent_types:
+                add_violation(
+                    "CLASS_AS_TOKEN",
+                    f"Class '{entity}' (Order {exp_ord}) mistakenly typed as TokenIndividual.",
+                )
+            for got_ord in explicit_orders:
+                if got_ord != exp_ord:
+                    add_violation(
+                        "WRONG_ORDER_TYPING",
+                        f"Class '{entity}' expected Order {exp_ord} but typed as Order {got_ord}.",
+                    )
+
+    # 2. Category inversion & cross-level rdfs:subClassOf
+    for s, p, o in generated_keys:
+        if p != "rdfs:subClassOf":
+            continue
+        if (s, p, o) in gold_keys:
+            continue
+        if o == "Class" and s in {"1stOrderClass", "2ndOrderClass", "3rdOrderClass"}:
+            continue
+        ord_s = entity_order.get(s)
+        ord_o = entity_order.get(o)
+        if ord_s is not None and ord_o is not None:
+            if (s, "rdf:type", o) in generated_keys or (ord_s < ord_o and o not in MLT_FOUNDATION_LEVELS):
+                add_violation(
+                    "CATEGORY_INVERSION",
+                    f"Category inversion: '{s}' (Order {ord_s}) declared rdfs:subClassOf '{o}' (Order {ord_o}).",
+                )
+            elif ord_s != ord_o:
+                add_violation(
+                    "CROSS_LEVEL_SUBCLASS",
+                    f"Cross-level specialization: '{s}' (Order {ord_s}) rdfs:subClassOf '{o}' (Order {ord_o}).",
+                )
+
+    # 3. Instantiation order leaps & type-vs-subclass conflation
+    for s, p, o in generated_keys:
+        if p != "rdf:type" or (s, p, o) in gold_keys:
+            continue
+        if o in {"Class", "ObjectProperty", "NamedIndividual", "Ontology", "TransitiveProperty"} | set(LEVEL_ORDER_NUM):
+            continue
+        if (s, "rdfs:subClassOf", o) in generated_keys:
+            add_violation(
+                "TYPE_SUBCLASS_CONFLATION",
+                f"Anti-pattern: '{s}' is both rdf:type and rdfs:subClassOf '{o}'.",
+            )
+        ord_s = entity_order.get(s)
+        ord_o = entity_order.get(o)
+        if ord_s is not None and ord_o is not None and ord_s != ord_o - 1:
+            add_violation(
+                "INSTANTIATION_ORDER_LEAP",
+                f"Order leap: '{s}' (Order {ord_s}) rdf:type '{o}' (Order {ord_o}).",
+            )
+
+    # 4. Misapplied intra-level subordination and cross-level powertype/characterization
+    for s, p, o in generated_keys:
+        if (s, p, o) in gold_keys:
+            continue
+        ord_s = entity_order.get(s)
+        ord_o = entity_order.get(o)
+        if p == "isSubordinateOf":
+            if ord_s is not None and ord_o is not None and (ord_s != ord_o or ord_s < 2):
+                add_violation(
+                    "INVALID_SUBORDINATION",
+                    f"Misapplied subordination: '{s}' (Order {ord_s}) isSubordinateOf '{o}' (Order {ord_o}).",
+                )
+        elif p in {"isPowertypeOf", "isCharacterizationOf"}:
+            if ord_s is not None and ord_o is not None and ord_s != ord_o + 1:
+                add_violation(
+                    "INVALID_CROSS_LEVEL_RELATION",
+                    f"Invalid {p}: '{s}' (Order {ord_s}) -> '{o}' (Order {ord_o}); expected Order(s) == Order(o) + 1.",
+                )
+
+    return violations
+
+
+def infer_metadata(path: Path, attempt_override: int | None = None) -> tuple[str, str, str, int]:
+    """Infer (domain, model, strategy, attempt) from structured or flat filenames."""
+    stem = path.stem
+
+    # Pattern 1: structured layout -> generated/<Domain>/<Model>_<Strategy>_attempt1.owl
+    if path.parent.name in EXPECTED_LEVELS:
+        domain = path.parent.name
+        m = re.search(
+            r"^(?P<model>.+?)_(?P<strategy>R\+FS|R\+ZS|FS|ZS)_(?:attempt|att)[_-]?(?P<attempt>[12])$",
+            stem,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            return (
+                domain,
+                m.group("model"),
+                m.group("strategy").upper(),
+                attempt_override or int(m.group("attempt")),
+            )
+        return domain, stem, "UNPARSED", attempt_override or 0
+
+    # Pattern 2: workspace flat layout -> <Strategy>_<Model>_<DomainIdx>.owl
+    m = re.match(
+        r"^(?P<strategy>R\+Fs|R\+Zs|Fs|Zero)_(?P<model>[A-Za-z0-9\-]+)_(?P<didx>[123])$",
+        stem,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        domain = DOMAIN_INDEX_MAP[m.group("didx")]
+        strategy = STRATEGY_PREFIX_MAP[m.group("strategy").upper()]
+        return domain, m.group("model"), strategy, attempt_override or 1
+
+    return path.parent.name, stem, "UNPARSED", attempt_override or 0
+
+
+def discover_input_files(generated_dir: Path) -> list[Path]:
+    """Discover evaluation files in generated/<Domain>/ or flat workspace layout."""
+    exts = {".owl", ".ttl", ".rdf", ".nt"}
+    if generated_dir.exists() and any((generated_dir / d).is_dir() for d in EXPECTED_LEVELS):
+        files = sorted(
+            p for p in generated_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in exts
+        )
+        if files:
+            return files
+
+    flat_pattern = re.compile(r"^(?:R\+Fs|R\+Zs|Fs|Zero)_[A-Za-z0-9\-]+_[123]\.(?:owl|ttl|rdf|nt)$", re.I)
+    files = sorted(p for p in ROOT.iterdir() if p.is_file() and flat_pattern.match(p.name))
+    if not files:
+        raise SystemExit(
+            f"No ontology files found under '{generated_dir}' or workspace flat files under '{ROOT}'."
+        )
+    return files
+
+
+def evaluate_keys(
+    label: str,
+    domain: str,
+    model: str,
+    strategy: str,
+    attempt: int,
+    generated_keys: set[tuple[str, str, str]],
+    gold_keys: set[tuple[str, str, str]],
+    parse_status: str = "OK",
+):
+    scores = {
+        "C1": score_c1(generated_keys, domain),
+        "C2": score_fixed_checks(generated_keys, EXPECTED_C2[domain]),
+        "C3": score_fixed_checks(generated_keys, EXPECTED_C3[domain]),
+        "C4": score_fixed_checks(generated_keys, EXPECTED_C4[domain]),
+        "C5": score_c5(generated_keys, gold_keys, domain),
+    }
+    overall = mean(scores[c]["score"] for c in ("C1", "C2", "C3", "C4", "C5"))
+    violations = (
+        detect_mlt_violations(generated_keys, gold_keys, domain)
+        if parse_status == "OK" else []
+    )
+    failed_checks_count = sum(len(scores[c]["failed_checks"]) for c in ("C1", "C2", "C3", "C4"))
+
+    row = {
+        "file": label,
+        "domain": domain,
+        "model": model,
+        "strategy": strategy,
+        "attempt": attempt,
+        "parse_status": parse_status,
+        "C1": round(scores["C1"]["score"], 2),
+        "C2": round(scores["C2"]["score"], 2),
+        "C3": round(scores["C3"]["score"], 2),
+        "C4": round(scores["C4"]["score"], 2),
+        "C5": round(scores["C5"]["score"], 2),
+        "overall_semantic_score": round(overall, 2),
+        "C5_precision": round(scores["C5"]["precision"], 2),
+        "C5_recall": round(scores["C5"]["recall"], 2),
+        "C5_F1": round(scores["C5"]["f1"], 2),
+        "C5_accuracy": round(scores["C5"]["accuracy"], 2),
+        "C5_class_recall": round(scores["C5"]["class_recall"], 2),
+        "C5_classes_found": scores["C5"]["classes_found"],
+        "C5_classes_expected": scores["C5"]["total_gold_classes"],
+        "C5_TP": scores["C5"]["tp"],
+        "C5_FP": scores["C5"]["fp"],
+        "C5_FN": scores["C5"]["fn"],
+        "C1_passed": scores["C1"]["passed"],
+        "C1_expected": scores["C1"]["applicable"],
+        "C2_passed": scores["C2"]["passed"],
+        "C2_expected": scores["C2"]["applicable"],
+        "C3_passed": scores["C3"]["passed"],
+        "C3_expected": scores["C3"]["applicable"],
+        "C4_passed": scores["C4"]["passed"],
+        "C4_expected": scores["C4"]["applicable"],
+        "triples_generated": len(generated_keys),
+        "triples_gold": len(gold_keys),
+        "violations_count": len(violations),
+        "failed_checks_count": failed_checks_count,
+    }
+    return row, scores, violations
+
+
+def evaluate_file(path: Path, gold_keys_by_domain: dict[str, set[tuple[str, str, str]]]):
+    """Evaluate all attempts contained in `path`."""
+    results = []
+    rel_path = str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+
+    for att_override, raw_chunk in extract_attempts_from_file(path):
+        domain, model, strategy, attempt = infer_metadata(path, att_override)
+        if domain not in gold_keys_by_domain:
+            raise ValueError(
+                f"Cannot identify domain for '{path}'. Use generated/<Taxonomy|Person|Business>/... "
+                "or <Strategy>_<Model>_<1|2|3>.owl."
+            )
+        label = f"{rel_path}#attempt{attempt}" if att_override is not None else rel_path
+        cleaned = clean_turtle_source(raw_chunk)
+        if len(cleaned) < 20:
+            results.append(
+                evaluate_keys(
+                    label, domain, model, strategy, attempt,
+                    set(), gold_keys_by_domain[domain], parse_status="EMPTY",
+                )
+            )
+            continue
+
+        try:
+            g = parse_rdf_text(raw_chunk, suffix=path.suffix)
+            gen_keys = graph_triples(g)
+            status = "OK"
+        except Exception as exc:
+            gen_keys = set()
+            status = f"PARSE_ERROR: {exc}"
+
+        results.append(
+            evaluate_keys(
+                label, domain, model, strategy, attempt,
+                gen_keys, gold_keys_by_domain[domain], parse_status=status,
+            )
+        )
+    return results
+
+
+def validate_gold_standards(gold_keys_by_domain: dict[str, set[tuple[str, str, str]]]):
+    """Verify every gold ontology achieves 100% on C1-C5 and 0 violations."""
+    print("[Gold Standard Self-Check]")
+    for domain, gkeys in gold_keys_by_domain.items():
+        row, scores, viols = evaluate_keys(
+            f"GOLD:{domain}", domain, "Gold", "GOLD", 1, gkeys, gkeys
+        )
+        print(
+            f"  {domain:<9} | Triples={row['triples_gold']:<2} | "
+            f"C1={row['C1']:5.1f}% C2={row['C2']:5.1f}% C3={row['C3']:5.1f}% "
+            f"C4={row['C4']:5.1f}% C5={row['C5']:5.1f}% | "
+            f"Overall={row['overall_semantic_score']:5.1f}% | Violations={len(viols)}"
+        )
+        for crit in ("C1", "C2", "C3", "C4"):
+            if scores[crit]["failed_checks"]:
+                print(f"    WARNING {domain} {crit} failed: {scores[crit]['failed_checks']}")
+
+
+def aggregate_rows(rows: list[dict], group_keys: list[str]) -> list[dict]:
+    """Compute Mean across metric columns for arbitrary group keys."""
+    groups = defaultdict(list)
+    for row in rows:
+        groups[tuple(row[k] for k in group_keys)].append(row)
+
+    def sort_key(item):
+        key = item[0]
+        parts = []
+        for kname, kval in zip(group_keys, key):
+            if kname == "domain" and kval in DOMAIN_ORDER:
+                parts.append((0, DOMAIN_ORDER.index(kval), kval))
+            elif kname == "strategy" and kval in STRATEGY_ORDER:
+                parts.append((0, STRATEGY_ORDER.index(kval), kval))
+            elif kname == "model" and kval in MODEL_ORDER:
+                parts.append((0, MODEL_ORDER.index(kval), kval))
+            else:
+                parts.append((1, 0, str(kval)))
+        return tuple(parts)
+
+    summary_rows = []
+    for key_vals, group in sorted(groups.items(), key=sort_key):
+        out = {k: v for k, v in zip(group_keys, key_vals)}
+        out["n_attempts"] = len(group)
+        out["n_valid_attempts"] = sum(1 for r in group if r["parse_status"] == "OK")
+        for metric in METRIC_NAMES:
+            vals = [float(r[metric]) for r in group]
+            out[f"{metric}_mean"] = round(mean(vals), 2)
+        summary_rows.append(out)
+    return summary_rows
+
+
+def write_csv(path: Path, rows: list[dict]):
+    if not rows:
+        return
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def format_ascii_table(headers: list[str], rows: list[list]) -> str:
+    widths = [max(len(str(h)), max((len(str(r[i])) for r in rows), default=0)) for i, h in enumerate(headers)]
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+    head = "| " + " | ".join(f"{str(h):<{widths[i]}}" for i, h in enumerate(headers)) + " |"
+    lines = [sep, head, sep]
+    for r in rows:
+        lines.append("| " + " | ".join(f"{str(r[i]):<{widths[i]}}" for i in range(len(headers))) + " |")
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def build_html_table(headers: list[str], rows: list[list], title: str = "") -> str:
+    html = f"<h3 style='color:#1e293b;margin-top:24px;font-family:Segoe UI,Arial,sans-serif;'>{title}</h3>\n" if title else ""
+    html += (
+        "<table style='border-collapse:collapse;width:100%;margin-bottom:24px;"
+        "font-family:Segoe UI,Arial,sans-serif;font-size:12.5px;border:1px solid #cbd5e1;'>\n"
+        "<thead><tr style='background:#1d4ed8;color:#ffffff;text-align:center;'>"
+    )
+    for h in headers:
+        html += f"<th style='border:1px solid #cbd5e1;padding:7px 9px;'>{h}</th>"
+    html += "</tr></thead><tbody>\n"
+    for idx, r in enumerate(rows):
+        bg = "#f8fafc" if idx % 2 == 0 else "#ffffff"
+        html += f"<tr style='background:{bg};'>"
+        for val in r:
+            html += f"<td style='border:1px solid #cbd5e1;padding:6px 8px;text-align:center;'>{val}</td>"
+        html += "</tr>\n"
+    html += "</tbody></table>\n"
+    return html
+
+
+def row_sort_key(row: dict):
+    d = row.get("domain", "")
+    s = row.get("strategy", "")
+    m = row.get("model", "")
+    return (
+        DOMAIN_ORDER.index(d) if d in DOMAIN_ORDER else len(DOMAIN_ORDER),
+        STRATEGY_ORDER.index(s) if s in STRATEGY_ORDER else len(STRATEGY_ORDER),
+        MODEL_ORDER.index(m) if m in MODEL_ORDER else len(MODEL_ORDER),
+        int(row.get("attempt", 0)),
+    )
+
+
+def build_report_tables(
+    rows: list[dict],
+    config_summary: list[dict],
+    marginal_strategy: list[dict],
+    marginal_model: list[dict],
+):
+    """Prepare formatted tables for console, HTML export, and Jupyter display."""
+    headers_attempt = [
+        "Domain", "Strat", "Model", "Att", "Status",
+        "Triples", "TP", "FP", "FN", "Prec (%)", "Rec (%)", "F1 (%)", "Acc (%)", "Cls Rec (%)",
+        "C1 (%)", "C2 (%)", "C3 (%)", "C4 (%)", "C5 (%)", "Overall (%)", "Viols", "Failed",
+    ]
+    rows_attempt = [
+        [
+            r["domain"], r["strategy"], r["model"], r["attempt"], r["parse_status"],
+            r["triples_generated"], r["C5_TP"], r["C5_FP"], r["C5_FN"],
+            f"{r['C5_precision']:.1f}", f"{r['C5_recall']:.1f}", f"{r['C5_F1']:.1f}", f"{r['C5_accuracy']:.1f}",
+            f"{r['C5_class_recall']:.1f} ({r['C5_classes_found']}/{r['C5_classes_expected']})",
+            f"{r['C1']:.1f}", f"{r['C2']:.1f}", f"{r['C3']:.1f}", f"{r['C4']:.1f}",
+            f"{r['C5']:.1f}", f"{r['overall_semantic_score']:.1f}",
+            r["violations_count"], r["failed_checks_count"],
+        ]
+        for r in sorted(rows, key=row_sort_key)
+    ]
+
+    def summary_table_rows(items: list[dict], lead_cols: list[str]) -> list[list]:
+        out = []
+        for r in items:
+            out.append(
+                [r[c] for c in lead_cols]
+                + [
+                    f"{r['n_attempts']}({r['n_valid_attempts']})",
+                    f"{r['C5_TP_mean']:.1f}",
+                    f"{r['C5_FP_mean']:.1f}",
+                    f"{r['C5_FN_mean']:.1f}",
+                    f"{r['C5_precision_mean']:.1f}",
+                    f"{r['C5_recall_mean']:.1f}",
+                    f"{r['C5_F1_mean']:.1f}",
+                    f"{r['C5_accuracy_mean']:.1f}",
+                    f"{r['C5_class_recall_mean']:.1f}",
+                    f"{r['C1_mean']:.1f}",
+                    f"{r['C2_mean']:.1f}",
+                    f"{r['C3_mean']:.1f}",
+                    f"{r['C4_mean']:.1f}",
+                    f"{r['C5_mean']:.1f}",
+                    f"{r['overall_semantic_score_mean']:.1f}",
+                    f"{r['violations_count_mean']:.1f}",
+                ]
+            )
+        return out
+
+    metric_headers = [
+        "N(OK)", "TP", "FP", "FN", "Prec (%)", "Rec (%)", "F1 (%)",
+        "Acc (%)", "Cls Rec", "C1", "C2", "C3", "C4", "C5",
+        "Overall (%)", "Viols",
+    ]
+    headers_cfg = ["Domain", "Strat", "Model"] + metric_headers
+    rows_cfg = summary_table_rows(config_summary, ["domain", "strategy", "model"])
+
+    headers_strat = ["Domain", "Strat"] + metric_headers
+    rows_strat = summary_table_rows(marginal_strategy, ["domain", "strategy"])
+
+    headers_model = ["Domain", "Model"] + metric_headers
+    rows_model = summary_table_rows(marginal_model, ["domain", "model"])
+
+    return [
+        ("1. Attempt-Level IR Metrics, Semantic Criteria & Violations", headers_attempt, rows_attempt),
+        ("2. Configuration Means (Domain × Strategy × Model)", headers_cfg, rows_cfg),
+        ("3A. Marginal Means by Strategy", headers_strat, rows_strat),
+        ("3B. Marginal Means by Model", headers_model, rows_model),
+    ]
+
+
+def _render_show_or_close(fig):
+    try:
+        if "ipykernel" in sys.modules or display is not None:
+            plt.show()
+    except Exception:
+        pass
+    plt.close(fig)
+
+
+def render_domain_plot(
+    domain: str,
+    config_summary: list[dict],
+    output_dir: Path,
+) -> Path:
+    """Create a 2x2 diagnostic figure for one domain (F1/Prec/Rec/Acc, Overall, Radar, Violations/FP)."""
+    dom_rows = [r for r in config_summary if r["domain"] == domain]
+    lookup = {(r["strategy"], r["model"]): r for r in dom_rows}
+    strats = [s for s in STRATEGY_ORDER if any(r["strategy"] == s for r in dom_rows)]
+    models = [m for m in MODEL_ORDER if any(r["model"] == m for r in dom_rows)]
+
+    fig = plt.figure(figsize=(19, 13), dpi=150)
+    plt.subplots_adjust(hspace=0.38, wspace=0.28)
+    x = np.arange(len(strats))
+    width = 0.25
+
+    # Panel 1: IR Precision, Recall, F1-Score & Triple Accuracy
+    ax1 = fig.add_subplot(2, 2, 1)
+    for idx, m in enumerate(models):
+        offset = (idx - (len(models) - 1) / 2.0) * width
+        f1_m = [lookup[(s, m)]["C5_F1_mean"] if (s, m) in lookup else 0.0 for s in strats]
+        prec_m = [lookup[(s, m)]["C5_precision_mean"] if (s, m) in lookup else 0.0 for s in strats]
+        rec_m = [lookup[(s, m)]["C5_recall_mean"] if (s, m) in lookup else 0.0 for s in strats]
+        acc_m = [lookup[(s, m)]["C5_accuracy_mean"] if (s, m) in lookup else 0.0 for s in strats]
+
+        bars = ax1.bar(
+            x + offset, f1_m, width,
+            label=f"{m} F1", color=MODEL_COLORS.get(m, "#64748b"),
+            edgecolor="#1e293b", linewidth=1.0, alpha=0.88,
+        )
+        ax1.scatter(x + offset - 0.05, prec_m, marker="^", s=34, color="#0f172a", zorder=5,
+                    label="Precision (▲)" if idx == 0 else None)
+        ax1.scatter(x + offset, rec_m, marker="o", s=30, color="#f59e0b", edgecolor="#0f172a",
+                    zorder=5, label="Recall (●)" if idx == 0 else None)
+        ax1.scatter(x + offset + 0.05, acc_m, marker="s", s=26, color="#ec4899", edgecolor="#0f172a",
+                    zorder=5, label="Accuracy (■)" if idx == 0 else None)
+        for b, val in zip(bars, f1_m):
+            if val > 0:
+                ax1.annotate(f"{val:.1f}%", xy=(b.get_x() + b.get_width() / 2, val),
+                             xytext=(0, 4), textcoords="offset points", ha="center",
+                             va="bottom", fontsize=7.5, fontweight="bold")
+    ax1.set_title(f"IR Metrics: Prec (▲), Rec (●), Acc (■) & F1 ({domain})", fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Percentage (%)", fontsize=10.5, fontweight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(strats, fontsize=10, fontweight="bold")
+    ax1.set_ylim(0, 112)
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left", fontsize=8, ncol=2)
+
+    # Panel 2: Fixed-Denominator Overall Semantic Score (Mean)
+    ax2 = fig.add_subplot(2, 2, 2)
+    for idx, m in enumerate(models):
+        offset = (idx - (len(models) - 1) / 2.0) * width
+        sem_m = [lookup[(s, m)]["overall_semantic_score_mean"] if (s, m) in lookup else 0.0 for s in strats]
+        bars = ax2.bar(
+            x + offset, sem_m, width,
+            label=m, color=MODEL_COLORS.get(m, "#64748b"),
+            edgecolor="#1e293b", linewidth=1.0,
+        )
+        for b, val in zip(bars, sem_m):
+            ax2.annotate(f"{val:.1f}%", xy=(b.get_x() + b.get_width() / 2, val),
+                         xytext=(0, 4), textcoords="offset points", ha="center",
+                         va="bottom", fontsize=7.5, fontweight="bold")
+    ax2.set_title(f"Fixed-Denominator Overall Semantic Score ({domain})", fontsize=12, fontweight="bold")
+    ax2.set_ylabel("Overall Semantic Score (%)", fontsize=10.5, fontweight="bold")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(strats, fontsize=10, fontweight="bold")
+    ax2.set_ylim(0, 112)
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    ax2.legend(loc="upper left", fontsize=8.5)
+
+    # Panel 3: C1-C5 Semantic Profile Radar (best configuration per model vs Gold)
+    ax3 = fig.add_subplot(2, 2, 3, polar=True)
+    crit_cols = ["C1_mean", "C2_mean", "C3_mean", "C4_mean", "C5_mean"]
+    crit_labels = ["C1 Abstraction", "C2 Meta-Class", "C3 Intra-Level", "C4 Cross-Level", "C5 Structural"]
+    angles = np.linspace(0, 2 * np.pi, len(crit_cols), endpoint=False).tolist()
+    angles += angles[:1]
+
+    def plot_radar(vals, label, color, ls="-"):
+        v = vals + vals[:1]
+        ax3.plot(angles, v, color=color, linewidth=2, linestyle=ls, label=label)
+        ax3.fill(angles, v, color=color, alpha=0.08)
+
+    plot_radar([100.0] * 5, "Gold (100%)", "#7c3aed", ls="--")
+    for m in models:
+        m_rows = [r for r in dom_rows if r["model"] == m]
+        if m_rows:
+            best = max(m_rows, key=lambda r: r["overall_semantic_score_mean"])
+            plot_radar([best[c] for c in crit_cols], f"{m} best ({best['strategy']})", MODEL_COLORS.get(m, "#64748b"))
+
+    ax3.set_xticks(angles[:-1])
+    ax3.set_xticklabels(crit_labels, fontsize=9, fontweight="bold")
+    ax3.set_ylim(0, 100)
+    ax3.set_title(f"C1-C5 Profile Radar — Best Strategy per Model ({domain})", fontsize=12, fontweight="bold", pad=18)
+    ax3.legend(loc="upper right", bbox_to_anchor=(1.35, 1.15), fontsize=8)
+
+    # Panel 4: MLT Violations Count & False Positives (Lower is Better)
+    ax4 = fig.add_subplot(2, 2, 4)
+    for idx, m in enumerate(models):
+        offset = (idx - (len(models) - 1) / 2.0) * width
+        viol_m = [lookup[(s, m)]["violations_count_mean"] if (s, m) in lookup else 0.0 for s in strats]
+        fp_m = [lookup[(s, m)]["C5_FP_mean"] if (s, m) in lookup else 0.0 for s in strats]
+        bars = ax4.bar(
+            x + offset, viol_m, width,
+            label=f"{m} Violations", color=MODEL_COLORS.get(m, "#64748b"),
+            edgecolor="#1e293b", linewidth=1.0, alpha=0.88,
+        )
+        ax4.plot(
+            x + offset, fp_m, marker="D", markersize=5, linestyle=":",
+            color=MODEL_COLORS.get(m, "#64748b"),
+            label=f"{m} FP (◆)",
+        )
+        for b, val in zip(bars, viol_m):
+            ax4.annotate(f"{val:.1f}", xy=(b.get_x() + b.get_width() / 2, val),
+                         xytext=(0, 3), textcoords="offset points", ha="center",
+                         va="bottom", fontsize=7.5, fontweight="bold")
+
+    ax4.set_title(f"MLT Violations (Bars) & False Positives (◆) ({domain}, Lower = Better)", fontsize=12, fontweight="bold")
+    ax4.set_ylabel("Count (Mean across attempts)", fontsize=10.5, fontweight="bold")
+    ax4.set_xticks(x)
+    ax4.set_xticklabels(strats, fontsize=10, fontweight="bold")
+    ax4.grid(axis="y", linestyle="--", alpha=0.4)
+    ax4.legend(loc="upper right", fontsize=7.5, ncol=2)
+
+    fig.suptitle(
+        f"MLT Ontology Benchmark — {domain} Domain (Fixed-Denominator Mean)",
+        fontsize=14, fontweight="bold", y=0.98,
+    )
+    out_path = output_dir / f"{domain.lower()}_evaluation_plots.png"
+    fig.savefig(out_path, bbox_inches="tight")
+    _render_show_or_close(fig)
+    return out_path
+
+
+def render_cross_domain_plot(rows: list[dict], config_summary: list[dict], output_dir: Path) -> Path:
+    """Create a cross-domain 2x2 summary dashboard across Taxonomy, Business, Person."""
+    domains = [d for d in DOMAIN_ORDER if any(r["domain"] == d for r in rows)]
+    models = [m for m in MODEL_ORDER if any(r["model"] == m for r in rows)]
+    strats = [s for s in STRATEGY_ORDER if any(r["strategy"] == s for r in rows)]
+
+    dom_model = aggregate_rows(rows, ["domain", "model"])
+    dm_lookup = {(r["domain"], r["model"]): r for r in dom_model}
+
+    strat_model = aggregate_rows(rows, ["strategy", "model"])
+    sm_lookup = {(r["strategy"], r["model"]): r for r in strat_model}
+
+    fig = plt.figure(figsize=(20, 14), dpi=150)
+    plt.subplots_adjust(hspace=0.40, wspace=0.28)
+    width = 0.25
+
+    # Panel 1: Overall Semantic Score by Domain × Model
+    ax1 = fig.add_subplot(2, 2, 1)
+    xd = np.arange(len(domains))
+    for idx, m in enumerate(models):
+        offset = (idx - (len(models) - 1) / 2.0) * width
+        vals = [dm_lookup[(d, m)]["overall_semantic_score_mean"] if (d, m) in dm_lookup else 0.0 for d in domains]
+        bars = ax1.bar(xd + offset, vals, width, label=m,
+                       color=MODEL_COLORS.get(m, "#64748b"), edgecolor="#1e293b")
+        for b, v in zip(bars, vals):
+            ax1.annotate(f"{v:.1f}%", xy=(b.get_x() + b.get_width() / 2, v),
+                         xytext=(0, 4), textcoords="offset points", ha="center", fontsize=8, fontweight="bold")
+    ax1.set_title("Cross-Domain Overall Semantic Score (Mean)", fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Overall Semantic Score (%)", fontsize=10.5, fontweight="bold")
+    ax1.set_xticks(xd)
+    ax1.set_xticklabels(domains, fontsize=10.5, fontweight="bold")
+    ax1.set_ylim(0, 108)
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left", fontsize=8.5)
+
+    # Panel 2: Cross-Domain IR Precision, Recall, Triple Accuracy & F1 by Strategy × Model
+    ax2 = fig.add_subplot(2, 2, 2)
+    xs = np.arange(len(strats))
+    for idx, m in enumerate(models):
+        offset = (idx - (len(models) - 1) / 2.0) * width
+        f1s = [sm_lookup[(s, m)]["C5_F1_mean"] if (s, m) in sm_lookup else 0.0 for s in strats]
+        precs = [sm_lookup[(s, m)]["C5_precision_mean"] if (s, m) in sm_lookup else 0.0 for s in strats]
+        recs = [sm_lookup[(s, m)]["C5_recall_mean"] if (s, m) in sm_lookup else 0.0 for s in strats]
+        accs = [sm_lookup[(s, m)]["C5_accuracy_mean"] if (s, m) in sm_lookup else 0.0 for s in strats]
+        bars = ax2.bar(xs + offset, f1s, width, label=f"{m} F1",
+                       color=MODEL_COLORS.get(m, "#64748b"), edgecolor="#1e293b", alpha=0.88)
+        ax2.scatter(xs + offset - 0.05, precs, marker="^", s=34, color="#0f172a", zorder=5,
+                    label="Precision (▲)" if idx == 0 else None)
+        ax2.scatter(xs + offset, recs, marker="o", s=30, color="#f59e0b", edgecolor="#0f172a",
+                    zorder=5, label="Recall (●)" if idx == 0 else None)
+        ax2.scatter(xs + offset + 0.05, accs, marker="s", s=26, color="#ec4899", edgecolor="#0f172a",
+                    zorder=5, label="Accuracy (■)" if idx == 0 else None)
+        for b, v in zip(bars, f1s):
+            ax2.annotate(f"{v:.1f}%", xy=(b.get_x() + b.get_width() / 2, v),
+                         xytext=(0, 4), textcoords="offset points", ha="center", fontsize=8, fontweight="bold")
+    ax2.set_title("Cross-Domain Prec (▲), Rec (●), Acc (■) & F1 by Strategy", fontsize=12, fontweight="bold")
+    ax2.set_ylabel("Percentage (%)", fontsize=10.5, fontweight="bold")
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels(strats, fontsize=10.5, fontweight="bold")
+    ax2.set_ylim(0, 112)
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    ax2.legend(loc="upper left", fontsize=8, ncol=2)
+
+    # Panel 3: Heatmap of C1-C5, Precision, Recall, F1 & Triple Accuracy
+    ax3 = fig.add_subplot(2, 2, 3)
+    hm_cols = [
+        "C1_mean", "C2_mean", "C3_mean", "C4_mean", "C5_mean",
+        "C5_precision_mean", "C5_recall_mean", "C5_F1_mean", "C5_accuracy_mean",
+    ]
+    hm_labels = ["C1", "C2", "C3", "C4", "C5", "Prec", "Rec", "F1", "Acc"]
+    row_labels = [f"{r['strategy']} · {r['model']}" for r in strat_model]
+    mat = np.array([[r[c] for c in hm_cols] for r in strat_model]) if strat_model else np.zeros((1, len(hm_cols)))
+    im = ax3.imshow(mat, cmap="YlGnBu", aspect="auto", vmin=0, vmax=100)
+    ax3.set_xticks(np.arange(len(hm_labels)))
+    ax3.set_xticklabels(hm_labels, fontsize=9, fontweight="bold")
+    ax3.set_yticks(np.arange(len(row_labels)))
+    ax3.set_yticklabels(row_labels, fontsize=8.5, fontweight="bold")
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            val = mat[i, j]
+            ax3.text(j, i, f"{val:.1f}", ha="center", va="center",
+                     color="white" if val > 58 else "#0f172a", fontsize=7.5, fontweight="bold")
+    ax3.set_title("Pooled Semantic & IR Metrics Heatmap (%)", fontsize=12, fontweight="bold")
+    fig.colorbar(im, ax=ax3, fraction=0.046, pad=0.04)
+
+    # Panel 4: Cross-Domain Mean Violations & False Positives (Lower = Better)
+    ax4 = fig.add_subplot(2, 2, 4)
+    for idx, m in enumerate(models):
+        offset = (idx - (len(models) - 1) / 2.0) * width
+        viols = [sm_lookup[(s, m)]["violations_count_mean"] if (s, m) in sm_lookup else 0.0 for s in strats]
+        fps = [sm_lookup[(s, m)]["C5_FP_mean"] if (s, m) in sm_lookup else 0.0 for s in strats]
+        bars = ax4.bar(xs + offset, viols, width, label=f"{m} Violations",
+                       color=MODEL_COLORS.get(m, "#64748b"), edgecolor="#1e293b", alpha=0.88)
+        ax4.plot(xs + offset, fps, marker="D", markersize=5, linestyle=":",
+                 color=MODEL_COLORS.get(m, "#64748b"), label=f"{m} FP (◆)")
+        for b, v in zip(bars, viols):
+            ax4.annotate(f"{v:.1f}", xy=(b.get_x() + b.get_width() / 2, v),
+                         xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8, fontweight="bold")
+    ax4.set_title("Cross-Domain Mean Violations (Bars) & False Positives (◆)", fontsize=12, fontweight="bold")
+    ax4.set_ylabel("Mean Count (Lower is Better)", fontsize=10.5, fontweight="bold")
+    ax4.set_xticks(xs)
+    ax4.set_xticklabels(strats, fontsize=10.5, fontweight="bold")
+    ax4.grid(axis="y", linestyle="--", alpha=0.4)
+    ax4.legend(loc="upper right", fontsize=7.5, ncol=2)
+
+    fig.suptitle(
+        "Cross-Domain MLT Ontology Evaluation Summary (Taxonomy, Person, Business)",
+        fontsize=15, fontweight="bold", y=0.98,
+    )
+    out_path = output_dir / "cross_domain_summary_plots.png"
+    fig.savefig(out_path, bbox_inches="tight")
+    _render_show_or_close(fig)
+    return out_path
+
+
+def build_latex_domain_table(config_summary: list[dict]) -> str:
+    """Build LaTeX table (two-attempt averages) with an Average column and bold group winners."""
+    lookup = {(r["domain"], r["strategy"], r["model"]): r for r in config_summary}
+    score_cols = ["C1_mean", "C2_mean", "C3_mean", "C4_mean", "C5_mean", "overall_semantic_score_mean"]
+
+    lines = [
+        r"\begin{table*}[htpb]",
+        r"\centering",
+        r"\footnotesize",
+        r"\caption{MLT Semantic Compliance and Violation Counts by Domain, Prompting Strategy, and LLM. The mean across both attempts is reported for each configuration.}",
+        r"\label{tab:domain_breakdown}",
+        r"\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}ll lcccccc c@{}}",
+        r"\toprule",
+        r"\textbf{Domain} & \textbf{Prompting} & \textbf{Model} &",
+        r"\textbf{C1} & \textbf{C2} & \textbf{C3} & \textbf{C4} & \textbf{C5} &",
+        r"\textbf{Average} & \textbf{Violations} \\",
+        r"& \textbf{Strategy} & &",
+        r"\textbf{Abstraction} & \textbf{Meta-Class} & \textbf{Intra-level} &",
+        r"\textbf{Cross-level} & \textbf{Structure} & \textbf{Score} & \textbf{(Count)} \\",
+    ]
+
+    for dom in DOMAIN_ORDER:
+        lines.append(r"\midrule")
+        dom_strats = [s for s in STRATEGY_ORDER if any((dom, s, m) in lookup for m in MODEL_ORDER)]
+        n_dom_rows = sum(len([m for m in MODEL_ORDER if (dom, s, m) in lookup]) for s in dom_strats)
+        first_dom_row = True
+
+        for s_idx, strat in enumerate(dom_strats):
+            if s_idx > 0:
+                lines.append(r"\cmidrule(lr){2-10}")
+            group_models = [m for m in MODEL_ORDER if (dom, strat, m) in lookup]
+            group_rows = [lookup[(dom, strat, m)] for m in group_models]
+
+            max_vals = {c: max(round(r[c], 1) for r in group_rows) for c in score_cols}
+            min_viol = min(round(r["violations_count_mean"], 1) for r in group_rows)
+
+            for m_idx, m in enumerate(group_models):
+                r = lookup[(dom, strat, m)]
+                dom_cell = rf"\multirow{{{n_dom_rows}}}{{*}}{{\textbf{{{dom}}}}}" if first_dom_row else ""
+                first_dom_row = False
+                strat_name = STRATEGY_DISPLAY_NAMES.get(strat, strat)
+                strat_cell = rf"\multirow{{{len(group_models)}}}{{*}}{{{strat_name}}}" if m_idx == 0 else ""
+
+                cells = []
+                for c in score_cols:
+                    v = round(r[c], 1)
+                    s_val = f"{v:.1f}"
+                    cells.append(rf"\textbf{{{s_val}}}" if v == max_vals[c] else s_val)
+
+                v_viol = round(r["violations_count_mean"], 1)
+                viol_str = f"{int(v_viol)}" if v_viol.is_integer() else f"{v_viol:.1f}"
+                viol_cell = rf"\textbf{{{viol_str}}}" if v_viol == min_viol else viol_str
+
+                lines.append(
+                    f"{dom_cell} & {strat_cell} & {m:<8} & "
+                    + " & ".join(cells)
+                    + f" & {viol_cell} \\\\"
+                )
+
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular*}",
+        "",
+        r"\vspace{2mm}",
+        r"\parbox{\textwidth}{\footnotesize",
+        r"\textit{Note:} C1--C5 denote Abstraction-Level Correctness, Meta-Class Correctness, Intra-Level Semantic Correctness, Cross-Level Semantic Correctness, and Structural Completeness, respectively, evaluated under the fixed-denominator protocol. \textit{Average} is the unweighted mean of C1--C5. All values are averaged across both generated attempts per configuration. Bold values indicate the highest criterion/average score within each domain--strategy group; for violations, bold indicates the lowest mean count.}",
+        r"\end{table*}",
+    ])
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description="Fixed-denominator MLT ontology evaluator.")
+    parser.add_argument(
+        "--generated",
+        type=Path,
+        default=GENERATED_DIR,
+        help="Directory containing domain subdirectories of generated OWL/TTL files.",
+    )
+    parser.add_argument(
+        "--gold-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing Gold_{Taxonomy,Person,Business}.{ttl,owl}.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=OUTPUT_DIR,
+        help="Directory for CSV, HTML, and PNG results.",
+    )
+    parser.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="Skip generating PNG plots.",
+    )
+    args, _ = parser.parse_known_args(argv)
+
+    gold_paths = resolve_gold_files(args.gold_dir)
+    gold_keys_by_domain = {}
+    for domain, gpath in gold_paths.items():
+        g = parse_rdf_text(gpath.read_text(encoding="utf-8", errors="ignore"), suffix=gpath.suffix)
+        gold_keys_by_domain[domain] = graph_triples(g)
+
+    validate_gold_standards(gold_keys_by_domain)
+
+    files = discover_input_files(args.generated)
+    rows = []
+    failed_rows = []
+    violation_rows = []
+
+    for path in files:
+        for row, scores, viols in evaluate_file(path, gold_keys_by_domain):
+            rows.append(row)
+            for crit in ("C1", "C2", "C3", "C4"):
+                for msg in scores[crit]["failed_checks"]:
+                    failed_rows.append({
+                        "file": row["file"],
+                        "domain": row["domain"],
+                        "model": row["model"],
+                        "strategy": row["strategy"],
+                        "attempt": row["attempt"],
+                        "parse_status": row["parse_status"],
+                        "criterion": crit,
+                        "failed_check": msg,
+                    })
+            for v in viols:
+                violation_rows.append({
+                    "file": row["file"],
+                    "domain": row["domain"],
+                    "model": row["model"],
+                    "strategy": row["strategy"],
+                    "attempt": row["attempt"],
+                    "violation_type": v["type"],
+                    "message": v["message"],
+                })
+
+    rows.sort(key=row_sort_key)
+    failed_rows.sort(key=row_sort_key)
+    violation_rows.sort(key=row_sort_key)
+
+    config_summary = aggregate_rows(rows, ["domain", "strategy", "model"])
+    marginal_strategy = aggregate_rows(rows, ["domain", "strategy"])
+    marginal_model = aggregate_rows(rows, ["domain", "model"])
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    attempt_csv = args.output / "attempt_level_results.csv"
+    summary_csv = args.output / "configuration_means.csv"
+    strat_csv = args.output / "marginal_by_strategy.csv"
+    model_csv = args.output / "marginal_by_model.csv"
+    failed_csv = args.output / "failed_checks_details.csv"
+    viol_csv = args.output / "violations_details.csv"
+    latex_out = args.output / "domain_breakdown_table.tex"
+
+    write_csv(attempt_csv, rows)
+    write_csv(summary_csv, config_summary)
+    write_csv(strat_csv, marginal_strategy)
+    write_csv(model_csv, marginal_model)
+    write_csv(failed_csv, failed_rows)
+    write_csv(viol_csv, violation_rows)
+    latex_out.write_text(build_latex_domain_table(config_summary), encoding="utf-8")
+
+    tables = build_report_tables(rows, config_summary, marginal_strategy, marginal_model)
+
+    html_out = args.output / "mlt_evaluation_tables.html"
+    with html_out.open("w", encoding="utf-8") as f:
+        f.write("<html><head><meta charset='utf-8'><title>MLT Fixed-Denominator Evaluation</title></head><body style='margin:24px;background:#f8fafc;'>")
+        f.write("<h1 style='font-family:Segoe UI,Arial,sans-serif;color:#0f172a;'>MLT Ontology Benchmark — Fixed-Denominator Evaluation</h1>")
+        for title, headers, trows in tables:
+            f.write(build_html_table(headers, trows, title))
+        f.write("</body></html>")
+
+    print(f"\nEvaluated {len(rows)} attempt(s) from {len(files)} file(s).")
+    for title, headers, trows in tables:
+        print(f"\n{title}")
+        print(format_ascii_table(headers, trows))
+
+    if display is not None and HTML is not None:
+        try:
+            for title, headers, trows in tables:
+                display(HTML(build_html_table(headers, trows, title)))
+        except Exception:
+            pass
+
+    plot_paths = []
+    if not args.no_plots:
+        for domain in DOMAIN_ORDER:
+            if any(r["domain"] == domain for r in config_summary):
+                plot_paths.append(render_domain_plot(domain, config_summary, args.output))
+        plot_paths.append(render_cross_domain_plot(rows, config_summary, args.output))
+
+    print("\n[Exported Files]")
+    for p in [attempt_csv, summary_csv, strat_csv, model_csv, failed_csv, viol_csv, html_out, latex_out, *plot_paths]:
+        print(f"  - {p}")
+
+
+if __name__ == "__main__":
+    main()
